@@ -21,6 +21,7 @@ Env vars:
 """
 
 import argparse
+import math
 import os
 import sqlite3
 import sys
@@ -32,6 +33,10 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 API_URL = "https://api.pokemontcg.io/v2/cards"
+
+MAX_ROUNDS = 5           # passes over pages that failed
+MAX_FAILS_IN_A_ROW = 6   # treat the API as down and pause
+MIN_COVERAGE = 0.5       # below this share of cards, report the run as failed
 
 
 # --------------------------------------------------------------------------- #
@@ -119,7 +124,7 @@ def connect(db_path):
 def make_session():
     s = requests.Session()
     retry = Retry(
-        total=5,
+        total=2,
         backoff_factor=1.5,
         status_forcelist=(429, 500, 502, 503, 504),
         allowed_methods=("GET",),
@@ -226,6 +231,8 @@ def main():
     ap.add_argument("--max-pages", type=int, default=0, help="0 = all pages (use a small number to test)")
     ap.add_argument("--query", default="", help='optional filter, e.g. "set.id:base1"')
     ap.add_argument("--sleep", type=float, default=0.5, help="seconds between requests")
+    ap.add_argument("--round-wait", type=float, default=120, help="seconds to wait before retrying failed pages")
+    ap.add_argument("--max-minutes", type=float, default=150, help="stop retrying after this long")
     args = ap.parse_args()
 
     today = date.today().isoformat()
@@ -234,69 +241,55 @@ def main():
 
     cards_seen = 0
     snap_count = 0
-    page = 1
     ok = True
     note = ""
-
-    print(f"[{datetime.now().isoformat(timespec='seconds')}] Collecting prices for {today}")
     total = 0
-    failed_pages = 0
-    skipped = []  # pages that failed after HTTP retries; re-attempted at end of run
-    while True:
-        try:
-            data = fetch_page(session, page, args.page_size, args.query)
-        except Exception as e:  # noqa: BLE001 — skip a bad page, don't abort the whole run
-            failed_pages += 1
-            skipped.append(page)
-            print(f"WARN: page {page} failed after retries ({type(e).__name__}: {e}) — skipping", file=sys.stderr)
-            if failed_pages >= 15:
-                ok = False
-                note = f"aborted after {failed_pages} failed pages"
-                break
-            page += 1
-            time.sleep(2.0)
-            if total and cards_seen >= total:
-                break
-            continue
+    pending = [1]       # pages still to fetch; page 1 tells us how many there are
+    last_page = None
+    started = time.monotonic()
 
-        batch = data.get("data", [])
-        total = data.get("totalCount", total)
-        if not batch:
-            break
+    def out_of_time():
+        return time.monotonic() - started > args.max_minutes * 60
 
-        rows = []
-        for c in batch:
-            upsert_card(conn, c, today)
-            rows.extend(snapshot_rows(c, today))
-        save_snapshots(conn, rows)
-        conn.commit()
+    print(f"[{datetime.now().isoformat(timespec='seconds')}] Collecting prices for {today}", flush=True)
 
-        cards_seen += len(batch)
-        snap_count += len(rows)
-        print(f"  page {page}: +{len(batch)} cards ({cards_seen}/{total}), +{len(rows)} prices")
-
-        if args.max_pages and page >= args.max_pages:
-            break
-        if total and cards_seen >= total:
-            break
-        page += 1
-        time.sleep(args.sleep)
-
-    # Second chance: re-attempt skipped pages once at the end of the run.
-    # By now the transient API hiccup has usually passed, so this recovers
-    # most one-day gaps (e.g. the 2026-07-02/07-04 runs that lost 500-750 cards).
-    still_skipped = []
-    if skipped and ok:
-        print(f"Retrying {len(skipped)} skipped page(s): {skipped}")
-        for p in skipped:
-            time.sleep(3.0)
+    # The API sometimes returns 500/502 errors for some pages. Go through every
+    # page, then come back to the failed ones after a pause, up to MAX_ROUNDS.
+    # Each good page is saved right away, so an outage never discards a page.
+    for round_no in range(1, MAX_ROUNDS + 1):
+        if round_no > 1:
+            wait = args.round_wait * (round_no - 1)
+            print(f"Round {round_no}: retrying {len(pending)} page(s) in {wait:.0f}s: {pending}", flush=True)
+            time.sleep(wait)
+        failed = []
+        in_a_row = 0
+        i = 0
+        while i < len(pending):
+            page = pending[i]
+            i += 1
             try:
-                data = fetch_page(session, p, args.page_size, args.query)
-            except Exception as e:  # noqa: BLE001
-                still_skipped.append(p)
-                print(f"WARN: page {p} failed again ({type(e).__name__}: {e})", file=sys.stderr)
+                data = fetch_page(session, page, args.page_size, args.query)
+                batch = data["data"]
+            except Exception as e:  # noqa: BLE001 - one bad page must not end the run
+                failed.append(page)
+                in_a_row += 1
+                print(f"WARN: page {page} failed ({type(e).__name__}: {str(e)[-90:]})", flush=True)
+                if last_page is None or in_a_row >= MAX_FAILS_IN_A_ROW or out_of_time():
+                    # API looks down: pause, then start with the untried pages so a
+                    # block of broken ones can't stop us reaching the rest.
+                    failed = pending[i:] + failed
+                    break
+                time.sleep(2.0)
                 continue
-            batch = data.get("data", [])
+            in_a_row = 0
+
+            if last_page is None:
+                total = data.get("totalCount", 0)
+                last_page = max(1, math.ceil(total / args.page_size))
+                if args.max_pages:
+                    last_page = min(last_page, args.max_pages)
+                pending.extend(range(2, last_page + 1))
+
             rows = []
             for c in batch:
                 upsert_card(conn, c, today)
@@ -305,18 +298,23 @@ def main():
             conn.commit()
             cards_seen += len(batch)
             snap_count += len(rows)
-            print(f"  retry page {p}: recovered {len(batch)} cards, +{len(rows)} prices")
-    elif skipped:
-        still_skipped = skipped  # aborted run: API is clearly down, don't hammer it
+            print(f"  page {page}: +{len(batch)} cards ({cards_seen}/{total}), +{len(rows)} prices", flush=True)
+            time.sleep(args.sleep)
 
-    # A few skipped pages is fine — keep what we collected. Only fail on zero data.
+        pending = failed
+        if not pending or out_of_time():
+            break
+
+    # Keep a partly complete day, but fail loudly if most of it is missing.
+    expected = min(total, last_page * args.page_size) if last_page else 0
     if cards_seen == 0:
         ok = False
-        note = note or "no cards collected"
-    elif still_skipped:
-        note = note or f"{len(still_skipped)} pages skipped even after retry: {still_skipped}"
-    elif skipped:
-        note = note or f"{len(skipped)} pages recovered on retry"
+        note = "no cards collected"
+    elif cards_seen < expected * MIN_COVERAGE:
+        ok = False
+        note = f"only {cards_seen} of {expected} cards collected"
+    elif pending:
+        note = f"{len(pending)} pages missing after retries: {pending}"
 
     conn.execute(
         "INSERT INTO run_log (run_at, captured_date, cards_seen, snapshots, ok, note) VALUES (?,?,?,?,?,?)",

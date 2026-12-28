@@ -24,6 +24,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Restore latest database
+        id: restore
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash db_store.sh restore
@@ -40,7 +41,10 @@ jobs:
         env:
           PPT_API_KEY: ${{ secrets.PPT_API_KEY }}
         run: python graded_scraper.py --db pokemon_prices.db --json graded-premiums.json
+      # Save even if collection was cut short, so a bad API day keeps whatever
+      # it got. Never save if the restore failed.
       - name: Save database
+        if: always() && steps.restore.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash db_store.sh save
