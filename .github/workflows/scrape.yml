@@ -23,11 +23,10 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: pip install -r requirements.txt
-      - name: Restore database from compressed copy
-        run: |
-          if [ -f pokemon_prices.db.gz ] && [ ! -f pokemon_prices.db ]; then
-            gunzip -k pokemon_prices.db.gz
-          fi
+      - name: Restore latest database
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash db_store.sh restore
       - name: Collect prices
         env:
           POKEMONTCG_API_KEY: ${{ secrets.POKEMONTCG_API_KEY }}
@@ -41,25 +40,31 @@ jobs:
         env:
           PPT_API_KEY: ${{ secrets.PPT_API_KEY }}
         run: python graded_scraper.py --db pokemon_prices.db --json graded-premiums.json
+      - name: Save database
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash db_store.sh save
       - name: Export site JSON
         run: python export_json.py pokemon_prices.db price-data.json
       - name: Generate 7-day predictions
         run: python predict.py --db pokemon_prices.db --predict --json predictions.json
-      - name: Compress database
-        run: gzip -9 -c pokemon_prices.db > pokemon_prices.db.gz
+      - name: Publish site JSON
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload data price-data.json --clobber
       - name: Commit updated data
         run: |
           git config user.name "price-bot"
           git config user.email "price-bot@users.noreply.github.com"
-          git rm --cached --ignore-unmatch --quiet pokemon_prices.db
-          git add pokemon_prices.db.gz price-data.json predictions.json
+          git checkout -- price-data.json   # too big for git; lives in the release now
+          git add predictions.json
           [ -f graded-premiums.json ] && git add graded-premiums.json || true
           if git diff --staged --quiet; then
             echo "No changes to commit."
           else
             git commit -m "Price snapshot $(date -u +%Y-%m-%d)"
             # Pull first: repo may have moved while this job ran (e.g. manual uploads).
-            # -X theirs: on conflict in generated files (db.gz, jsons), keep OUR
+            # -X theirs: on conflict in generated files (jsons), keep OUR
             # freshly built versions instead of failing and losing the snapshot.
             # (During rebase, "theirs" = the commit being replayed, i.e. ours.)
             git pull --rebase -X theirs origin main

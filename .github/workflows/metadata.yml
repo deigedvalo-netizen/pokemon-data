@@ -22,29 +22,21 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: pip install -r requirements.txt
-      - name: Restore database from compressed copy
-        run: |
-          if [ -f pokemon_prices.db.gz ] && [ ! -f pokemon_prices.db ]; then
-            gunzip -k pokemon_prices.db.gz
-          fi
+      - name: Restore latest database
+        id: restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash db_store.sh restore
       - name: Build/refresh cards_metadata
         env:
           POKEMONTCG_API_KEY: ${{ secrets.POKEMONTCG_API_KEY }}
         run: python build_metadata.py --db pokemon_prices.db
       - name: Seed manual tags (fills NULLs only, never overwrites hand edits)
         run: python fill_manual_tags.py --db pokemon_prices.db
-      # Run even if the build step exited non-zero (validation warnings):
-      # whatever was synced is still worth saving.
-      - name: Compress database
-        if: always()
-        run: gzip -9 -c pokemon_prices.db > pokemon_prices.db.gz
-      - name: Commit updated data
-        if: always()
-        run: |
-          git config user.name "metadata-bot"
-          git config user.email "actions@users.noreply.github.com"
-          git add pokemon_prices.db.gz
-          git commit -m "Weekly cards_metadata refresh" || echo "no changes"
-          # Pull first: repo may have moved while this job ran (e.g. manual uploads)
-          git pull --rebase origin main
-          git push
+      # Run even if the build step reported validation warnings, but never if
+      # the restore failed.
+      - name: Save database
+        if: always() && steps.restore.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash db_store.sh save
